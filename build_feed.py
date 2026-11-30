@@ -1,7 +1,12 @@
 """Turn VPN Gate's public server list into a compact feed of SSTP servers."""
 import base64
 import binascii
+import hashlib
 import ipaddress
+import socket
+import ssl
+import time
+import uuid
 from dataclasses import dataclass
 
 
@@ -77,3 +82,55 @@ def parse_csv(text: str) -> list[Server]:
         seen.add((server.host, server.port))
         servers.append(server)
     return servers
+
+
+@dataclass(frozen=True)
+class Check:
+    ok: bool
+    fingerprint: str
+    ms: int
+
+
+FAILED = Check(ok=False, fingerprint="", ms=0)
+
+
+def hello_bytes(host: str) -> bytes:
+    """The SSTP opening request: an HTTP-like duplex POST, no login and no traffic."""
+    guid = str(uuid.uuid4()).upper()
+    return (
+        "SSTP_DUPLEX_POST /sra_{BA195980-CD49-458b-9E23-C84EE0ADCD75}/ HTTP/1.1\r\n"
+        f"Host: {host}\r\n"
+        "Content-Length: 18446744073709551615\r\n"
+        f"SSTPCORRELATIONID: {{{guid}}}\r\n\r\n"
+    ).encode()
+
+
+def _read_first_line(tls: ssl.SSLSocket, limit: int = 256) -> str:
+    data = b""
+    while b"\r\n" not in data and len(data) < limit:
+        chunk = tls.recv(limit - len(data))
+        if not chunk:
+            break
+        data += chunk
+    return data.split(b"\r\n", 1)[0].decode("latin-1")
+
+
+def sstp_check(host: str, port: int, timeout: float = 6.0) -> Check:
+    """Send the SSTP opening request over TLS and see whether the server accepts it."""
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    started = time.monotonic()
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as raw:
+            with context.wrap_socket(raw) as tls:
+                tls.settimeout(timeout)
+                tls.sendall(hello_bytes(host))
+                first_line = _read_first_line(tls)
+                certificate = tls.getpeercert(binary_form=True)
+    except (OSError, ssl.SSLError):
+        return FAILED
+    if not first_line.startswith("HTTP/1.1 200") or not certificate:
+        return FAILED
+    ms = round((time.monotonic() - started) * 1000)
+    return Check(ok=True, fingerprint=hashlib.sha256(certificate).hexdigest(), ms=ms)
