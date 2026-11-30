@@ -29,3 +29,7 @@ class ParseCsv(unittest.TestCase):
     def test_commas_in_operator_and_message_do_not_shift_fields(self):
         [server] = parse_csv(csv(row(operator="Acme, Inc", message="hi, there")))
         self.assertEqual((server.country, server.port), ("JP", 443))
+
+    def test_country_codes_are_upper_case(self):
+        [server] = parse_csv(csv(row(cc="jp")))
+        self.assertEqual(server.country, "JP")

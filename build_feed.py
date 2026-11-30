@@ -66,6 +66,7 @@ def _parse_row(line: str) -> Server | None:
     country = fields[6]
     if len(country) != 2 or not (country.isascii() and country.isalpha()):
         return None
+    country = country.upper()
     try:
         score = int(fields[2])
         speed = int(fields[4])
@@ -118,10 +119,23 @@ def hello_bytes(host: str) -> bytes:
     ).encode()
 
 
-def _read_first_line(tls: ssl.SSLSocket, limit: int = 256) -> str:
+def _seconds_left(deadline: float) -> float:
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("check ran out of time")
+    return left
+
+
+def read_first_line(recv: Callable[[int, float], bytes], deadline: float, limit: int = 256) -> str:
+    """Read up to the first CRLF. `recv(size, seconds)` must not wait longer than `seconds`.
+
+    Raises TimeoutError (an OSError) once `deadline` (a time.monotonic() value) has passed,
+    however slowly the bytes arrive.
+    """
     data = b""
     while b"\r\n" not in data and len(data) < limit:
-        chunk = tls.recv(limit - len(data))
+        chunk = recv(limit - len(data), _seconds_left(deadline))
+        _seconds_left(deadline)
         if not chunk:
             break
         data += chunk
@@ -129,17 +143,27 @@ def _read_first_line(tls: ssl.SSLSocket, limit: int = 256) -> str:
 
 
 def sstp_check(host: str, port: int, timeout: float = 6.0) -> Check:
-    """Send the SSTP opening request over TLS and see whether the server accepts it."""
+    """Send the SSTP opening request over TLS and see whether the server accepts it.
+
+    The connect, the handshake and the read share one deadline of `timeout` seconds.
+    """
     context = ssl.create_default_context()
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
     started = time.monotonic()
+    deadline = started + timeout
+
     try:
-        with socket.create_connection((host, port), timeout=timeout) as raw:
+        with socket.create_connection((host, port), timeout=_seconds_left(deadline)) as raw:
+            raw.settimeout(_seconds_left(deadline))
             with context.wrap_socket(raw) as tls:
-                tls.settimeout(timeout)
+                def recv(size: int, seconds: float) -> bytes:
+                    tls.settimeout(seconds)
+                    return tls.recv(size)
+
+                tls.settimeout(_seconds_left(deadline))
                 tls.sendall(hello_bytes(host))
-                first_line = _read_first_line(tls)
+                first_line = read_first_line(recv, deadline)
                 certificate = tls.getpeercert(binary_form=True)
     except (OSError, ssl.SSLError):
         return FAILED

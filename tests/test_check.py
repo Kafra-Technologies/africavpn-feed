@@ -2,7 +2,7 @@ import socket
 import time
 import unittest
 
-from build_feed import Check, hello_bytes, sstp_check
+from build_feed import Check, hello_bytes, read_first_line, sstp_check
 
 
 class SstpCheck(unittest.TestCase):
@@ -29,3 +29,31 @@ class SstpCheck(unittest.TestCase):
         result = sstp_check("127.0.0.1", server.getsockname()[1], timeout=1.0)
         self.assertEqual(result, Check(ok=False, fingerprint="", ms=0))
         self.assertLess(time.monotonic() - started, 3.0)
+
+    def test_a_dripping_server_gives_up_at_the_deadline(self):
+        def drip(size, seconds):
+            time.sleep(0.1)
+            return b"H"
+
+        started = time.monotonic()
+        with self.assertRaises(OSError):  # sstp_check turns any OSError into a failed check
+            read_first_line(drip, deadline=started + 1.0)
+        self.assertLess(time.monotonic() - started, 1.5)
+
+    def test_the_reader_never_waits_past_the_deadline(self):
+        waits = []
+
+        def drip(size, seconds):
+            waits.append(seconds)
+            time.sleep(0.05)
+            return b"H"
+
+        deadline = time.monotonic() + 0.3
+        with self.assertRaises(OSError):
+            read_first_line(drip, deadline=deadline)
+        self.assertTrue(all(0 < w <= 0.3 for w in waits), waits)
+
+    def test_the_reader_returns_the_first_line(self):
+        chunks = [b"HTTP/1.1 2", b"00 OK\r\nrest"]
+        line = read_first_line(lambda size, seconds: chunks.pop(0), deadline=time.monotonic() + 1.0)
+        self.assertEqual(line, "HTTP/1.1 200 OK")
